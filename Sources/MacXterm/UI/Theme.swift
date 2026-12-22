@@ -85,13 +85,14 @@ enum Prefs {
     static let sftpHeight = "sftpHeight"
     static let statsEnabledKey = "statsEnabled"
     static let statsIntervalKey = "statsInterval"
+    static let restoreTabs = "restoreTabs"
     static let systemMono = "SF Mono"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
             fontName: systemMono, fontSize: 13.0, theme: TerminalTheme.defaultDark.rawValue,
             copyOnSelect: false, pasteOnRightClick: false, sftpHeight: 300.0,
-            statsEnabledKey: true, statsIntervalKey: 3.0,
+            statsEnabledKey: true, statsIntervalKey: 3.0, restoreTabs: true,
         ])
     }
 

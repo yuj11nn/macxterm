@@ -141,12 +141,7 @@ private struct FileBrowser: View {
         p.canChooseDirectories = true
         p.prompt = "Загрузить"
         guard p.runModal() == .OK else { return }
-        let dir = fs.path
-        for u in p.urls {
-            app.transfers.upload(fs.session, local: u, toRemoteDir: dir) { [fs] r in
-                if case .success = r, fs.path == dir { fs.refresh() }
-            }
-        }
+        app.upload(p.urls, to: fs.path, fs: fs)
     }
 
     // MARK: Контент
@@ -201,7 +196,7 @@ private struct FileBrowser: View {
         let dirs = visible.filter(\.isDir).count
         let size = visible.filter { !$0.isDir }.reduce(Int64(0)) { $0 + $1.size }
         return HStack(spacing: 6) {
-            Text("\(visible.count) объект." + (dirs > 0 ? "  папок: \(dirs)" : "") + "  ·  " +
+            Text(Fmt.plural(visible.count, "объект", "объекта", "объектов") + (dirs > 0 ? ", папок: \(dirs)" : "") + "  ·  " +
                  ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
             Spacer()
             if fs.followTerminal { Label("следует", systemImage: "link").labelStyle(.titleAndIcon) }
@@ -338,7 +333,7 @@ private struct ChmodSheet: View {
                     Task { if let e = await fs.chmod(item, mode: m) { app.showToast(e, icon: "xmark.octagon", isError: true) } }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(Int(octal, radix: 8) == nil)
+                .disabled(Int(octal, radix: 8).map { !(0...0o7777).contains($0) } ?? true)
             }
         }
         .padding(20)

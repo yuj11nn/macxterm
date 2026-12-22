@@ -10,10 +10,23 @@ struct SettingsView: View {
     @AppStorage(Prefs.statsIntervalKey) private var statsInterval = 3.0
     @AppStorage(AgentController.enabledKey) private var agentEnabled = false
     @AppStorage(AgentController.confirmKey) private var agentConfirm = true
+    @AppStorage(Prefs.restoreTabs) private var restoreTabs = true
     @State private var fonts = Prefs.monospacedFonts
 
     var body: some View {
+        // Одним списком окно не помещается на экран небольшого MacBook.
+        TabView {
+            general.tabItem { Label("Основные", systemImage: "gearshape") }
+            agent.tabItem { Label("Агент", systemImage: "sparkles") }
+        }
+        .frame(width: 440)
+    }
+
+    private var general: some View {
         Form {
+            Section("Запуск") {
+                Toggle("Открывать вкладки прошлого сеанса", isOn: $restoreTabs)
+            }
             Section("Терминал") {
                 Picker("Тема", selection: $theme) {
                     ForEach(TerminalTheme.allCases) { Text($0.title).tag($0.rawValue) }
@@ -36,20 +49,25 @@ struct SettingsView: View {
                 }
                 .disabled(!statsEnabled)
             }
+        }
+        .formStyle(.grouped)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var agent: some View {
+        Form {
             Section {
                 Toggle("Разрешить ИИ-агентам (MCP) работать с серверами", isOn: $agentEnabled)
                 Toggle("Спрашивать перед командами и записью файлов", isOn: $agentConfirm)
                     .disabled(!agentEnabled)
                 AgentSetupCard().disabled(!agentEnabled)
-            } header: {
-                Text("Агент")
             } footer: {
                 Text("Любой MCP-клиент (Claude, Cursor, Codex, VS Code и другие) подключается к MacXterm локально и работает с сохранёнными сессиями. Пароли остаются в Keychain.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

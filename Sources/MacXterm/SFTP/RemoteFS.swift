@@ -46,7 +46,6 @@ final class RemoteFS {
         }
     }
 
-    func connectionFailed(_ msg: String) { phase = .failed(msg) }
     func connectionLost() { phase = .offline; loadTask?.cancel(); isLoading = false }
     func shutdown() { loadTask?.cancel() }
 
@@ -71,28 +70,34 @@ final class RemoteFS {
     func goHome() { navigate("~") }
 
     /// Переход с записью в историю (назад/вперёд).
-    func navigate(_ p: String) {
+    func navigate(_ target: String) {
+        // Введённый вручную относительный путь считаем от текущего каталога.
+        let p = target.hasPrefix("/") || target.hasPrefix("~") || path.isEmpty ? target : FileItem.join(path, target)
         guard p != path else { refresh(); return }
+        let history = (backStack, forwardStack)
         if !path.isEmpty { backStack.append(path); forwardStack.removeAll() }
         filter = ""
-        load(p)
+        load(p, onFailure: history)
     }
 
     func goBack() {
+        let history = (backStack, forwardStack)
         guard let p = backStack.popLast() else { return }
         forwardStack.append(path)
         filter = ""
-        load(p)
+        load(p, onFailure: history)
     }
 
     func goForward() {
+        let history = (backStack, forwardStack)
         guard let p = forwardStack.popLast() else { return }
         backStack.append(path)
         filter = ""
-        load(p)
+        load(p, onFailure: history)
     }
 
-    func load(_ target: String) {
+    /// `onFailure` — история переходов, которую нужно вернуть, если каталог не открылся.
+    private func load(_ target: String, onFailure history: ([String], [String])? = nil) {
         loadTask?.cancel()
         isLoading = true
         loadTask = Task { [weak self] in
@@ -107,20 +112,15 @@ final class RemoteFS {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = error.localizedDescription
+                if let history { (self.backStack, self.forwardStack) = history }
             }
             self.isLoading = false
         }
     }
 
-    private func shellPath(_ p: String) -> String {
-        if p == "~" { return "\"$HOME\"" }
-        if p.hasPrefix("~/") { return "\"$HOME\"/" + SSHCommandBuilder.quote(String(p.dropFirst(2))) }
-        return SSHCommandBuilder.quote(p)
-    }
-
     private func list(_ target: String) async throws -> (String, [FileItem]) {
         let script = """
-        cd \(shellPath(target)) 2>/dev/null || { echo "No access: \(target.replacingOccurrences(of: "\"", with: ""))" >&2; exit 2; }
+        cd \(SSHCommandBuilder.quotePath(target)) 2>/dev/null || { printf '%s\\n' \(SSHCommandBuilder.quote("Нет доступа или каталога: " + target)) >&2; exit 2; }
         pwd
         if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then
           echo __FIND__
@@ -151,7 +151,24 @@ final class RemoteFS {
 
     private func perform(_ script: String) async -> String? {
         do { try await sh(script); refresh(); return nil }
-        catch { self.error = error.localizedDescription; refresh(); return error.localizedDescription }
+        catch { pendingSelection = nil; refresh(); return error.localizedDescription }
+    }
+
+    /// Проверка перед mv: занятое имя — ошибка, а не тихая замена чужого файла.
+    private func refuseIfExists(_ path: String) -> String {
+        let q = SSHCommandBuilder.quote(path)
+        let msg = SSHCommandBuilder.quote("«\((path as NSString).lastPathComponent)» уже существует")
+        return "if [ -e \(q) ] || [ -L \(q) ]; then printf '%s\\n' \(msg) >&2; exit 1; fi\n"
+    }
+
+    /// Какие из имён уже есть в каталоге `dir`.
+    func existing(_ names: [String], in dir: String) async -> Set<String> {
+        let script = names.enumerated().map { i, n in
+            let q = SSHCommandBuilder.quote(FileItem.join(dir, n))
+            return "if [ -e \(q) ] || [ -L \(q) ]; then echo \(i); fi"
+        }.joined(separator: "\n") + "\nexit 0\n"
+        guard let out = try? await sh(script) else { return [] }
+        return Set(out.split(separator: "\n").compactMap { Int($0) }.filter(names.indices.contains).map { names[$0] })
     }
 
     func uniqueName(_ base: String) -> String {
@@ -175,7 +192,8 @@ final class RemoteFS {
     func move(_ paths: [String], toDir dir: String) async -> String? {
         let src = paths.filter { $0 != dir && FileItem.parent(of: $0) != dir && !dir.hasPrefix($0 + "/") }
         guard !src.isEmpty else { return nil }
-        return await perform("mv -- " + src.map { SSHCommandBuilder.quote($0) }.joined(separator: " ") + " " + SSHCommandBuilder.quote(dir + "/"))
+        let checks = src.map { refuseIfExists(FileItem.join(dir, ($0 as NSString).lastPathComponent)) }.joined()
+        return await perform(checks + "mv -- " + src.map { SSHCommandBuilder.quote($0) }.joined(separator: " ") + " " + SSHCommandBuilder.quote(dir + "/"))
     }
 
     func duplicate(_ item: FileItem) async -> String? {
@@ -196,7 +214,7 @@ final class RemoteFS {
     func rename(_ item: FileItem, to name: String) async -> String? {
         let dst = FileItem.join(FileItem.parent(of: item.path), name)
         pendingSelection = (name, false)
-        return await perform("mv -- \(SSHCommandBuilder.quote(item.path)) \(SSHCommandBuilder.quote(dst))")
+        return await perform(refuseIfExists(dst) + "mv -- \(SSHCommandBuilder.quote(item.path)) \(SSHCommandBuilder.quote(dst))")
     }
 
     func delete(_ items: [FileItem]) async -> String? {

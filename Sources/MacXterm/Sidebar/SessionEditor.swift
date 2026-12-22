@@ -23,7 +23,10 @@ struct SessionEditor: View {
         _color = State(initialValue: SessionColor(rawValue: target.session.color ?? "") ?? .none)
     }
 
-    private var valid: Bool { !s.host.trimmingCharacters(in: .whitespaces).isEmpty && Int(portText) != nil }
+    private var valid: Bool {
+        Session.isValidAddress(host: s.host.trimmingCharacters(in: .whitespaces), user: s.user.trimmingCharacters(in: .whitespaces))
+            && Int(portText).map(Tunnel.isValidPort) == true
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -66,7 +69,7 @@ struct SessionEditor: View {
                     Picker("Цвет", selection: $color) {
                         ForEach(SessionColor.allCases) { c in
                             if let col = c.color {
-                                Label { Text(c.rawValue.capitalized) } icon: { Image(systemName: "circle.fill").foregroundStyle(col) }.tag(c)
+                                Label { Text(c.title) } icon: { Image(systemName: "circle.fill").foregroundStyle(col) }.tag(c)
                             } else { Text("Нет").tag(c) }
                         }
                     }
@@ -118,18 +121,20 @@ struct SessionEditor: View {
         s.port = Int(portText) ?? 22
         s.color = color == .none ? nil : color.rawValue
         if s.name.trimmingCharacters(in: .whitespaces).isEmpty { s.name = s.host }
+        var saved = true
         switch s.authType {
         case .password:
             Keychain.delete(s.id, kind: .passphrase)
-            if !password.isEmpty { Keychain.set(password, for: s.id, kind: .password) }
+            if !password.isEmpty { saved = Keychain.set(password, for: s.id, kind: .password) }
             else if forgetSecret { Keychain.delete(s.id, kind: .password) }
         case .key:
             Keychain.delete(s.id, kind: .password)
-            if !passphrase.isEmpty { Keychain.set(passphrase, for: s.id, kind: .passphrase) }
+            if !passphrase.isEmpty { saved = Keychain.set(passphrase, for: s.id, kind: .passphrase) }
             else if forgetSecret { Keychain.delete(s.id, kind: .passphrase) }
         case .agent:
             Keychain.deleteAll(for: s.id)
         }
+        if !saved { app.showToast("Не удалось сохранить пароль в Keychain", icon: "exclamationmark.triangle", isError: true) }
         app.store.upsert(s)
         dismiss()
         if connect { app.connect(s) }
@@ -147,7 +152,7 @@ struct QuickConnectSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Быстрое подключение").font(.headline)
-            TextField("user@host:port", text: $text)
+            TextField("user@host:port или команда ssh", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(.body, design: .monospaced))
                 .focused($focused)
@@ -169,7 +174,7 @@ struct QuickConnectSheet: View {
                 Spacer()
                 Button("Отмена", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Подключить", action: go).keyboardShortcut(.defaultAction)
-                    .disabled(Session.parse(quick: text) == nil)
+                    .disabled(Session.parse(quick: text, allowOptions: true) == nil)
             }
         }
         .padding(18)
@@ -178,9 +183,8 @@ struct QuickConnectSheet: View {
     }
 
     private func go() {
-        guard let s = Session.parse(quick: text) else { return }
-        if saveToList { app.store.upsert(s) }
+        guard let s = Session.parse(quick: text, allowOptions: true) else { return }
         dismiss()
-        app.connect(s)
+        app.quickConnect(s, save: saveToList)
     }
 }

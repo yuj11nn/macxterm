@@ -2,18 +2,20 @@ import AppKit
 import Foundation
 
 /// «Открыть в редакторе»: скачиваем во временный каталог, следим за ним и заливаем файл обратно после сохранения.
-/// Следим за каталогом, а не за файлом: редакторы (TextEdit и др.) сохраняют атомарно через rename.
+/// Раз в секунду смотрим на время изменения: так ловятся и атомарное сохранение (TextEdit), и запись «на месте» (VS Code, nano).
 @MainActor
 final class RemoteEditWatcher {
     private final class Watch {
         let session: Session
         let remotePath: String
         let local: URL
-        var source: DispatchSourceFileSystemObject?
-        var lastMod: Date?
-        var debounce: Task<Void, Never>?
+        /// Версия, которая сейчас на сервере.
+        var syncedMod: Date?
+        /// Время изменения на прошлой проверке: заливаем, когда файл перестал меняться.
+        var seenMod: Date?
+        /// Версия, которую не удалось залить: повторим после следующего сохранения.
+        var failedMod: Date?
         var uploading = false
-        var pending = false
         init(session: Session, remotePath: String, local: URL) {
             self.session = session; self.remotePath = remotePath; self.local = local
         }
@@ -22,11 +24,16 @@ final class RemoteEditWatcher {
     weak var transfers: TransferQueue?
     var onUploaded: ((String) -> Void)?
     var onError: ((String) -> Void)?
+    /// Файл на сервере обновлён: сессия и каталог.
+    var onRemoteChanged: ((Session, String) -> Void)?
     private var watches: [String: Watch] = [:]
+    private var pollTask: Task<Void, Never>?
 
     func open(_ s: Session, item: FileItem, with appURL: URL? = nil) {
         let key = s.id.uuidString + "|" + s.destination + "|" + item.path
-        if let w = watches[key], FileManager.default.fileExists(atPath: w.local.path) {
+        // Копию используем повторно, только если на сервере всё ещё та же версия файла.
+        if let w = watches[key], let local = Self.mtime(w.local),
+           w.uploading || local != w.syncedMod || Self.isSame(item, w.local, local) {
             openInEditor(w.local, with: appURL)
             return
         }
@@ -36,9 +43,10 @@ final class RemoteEditWatcher {
             switch r {
             case .success(let url):
                 let w = Watch(session: s, remotePath: item.path, local: url)
-                w.lastMod = Self.mtime(url)
+                w.syncedMod = Self.mtime(url)
+                w.seenMod = w.syncedMod
                 self.watches[key] = w
-                self.startWatching(w, dir: dir)
+                self.startPolling()
                 self.openInEditor(url, with: appURL)
             case .failure(let e):
                 if !(e is CancellationError) { self.onError?("Не удалось открыть \(item.name): \(e.localizedDescription)") }
@@ -61,55 +69,49 @@ final class RemoteEditWatcher {
         ws.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     }
 
-    private func startWatching(_ w: Watch, dir: URL) {
-        let fd = Darwin.open(dir.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .extend], queue: .main)
-        src.setEventHandler { [weak self, weak w] in
-            MainActor.assumeIsolated {
-                guard let self, let w else { return }
-                self.changed(w)
+    private func startPolling() {
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return }
+                self.watches.values.forEach(self.check)
             }
         }
-        src.setCancelHandler { close(fd) }
-        src.resume()
-        w.source = src
     }
 
-    private func changed(_ w: Watch) {
-        w.debounce?.cancel()
-        w.debounce = Task { [weak self, weak w] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self, let w else { return }
-            guard let m = Self.mtime(w.local), m != w.lastMod else { return }
-            self.upload(w, mod: m)
-        }
+    private func check(_ w: Watch) {
+        guard !w.uploading, let m = Self.mtime(w.local) else { return }
+        defer { w.seenMod = m }
+        if m != w.syncedMod, m != w.failedMod, m == w.seenMod { upload(w, mod: m) }
     }
 
     private func upload(_ w: Watch, mod: Date) {
-        if w.uploading { w.pending = true; return }
         w.uploading = true
-        w.lastMod = mod
+        w.syncedMod = mod
+        // Если файл сохранят ещё раз во время заливки, следующая проверка увидит новое время.
         transfers?.upload(w.session, local: w.local, toRemotePath: w.remotePath) { [weak self, weak w] r in
             guard let self, let w else { return }
             w.uploading = false
             switch r {
-            case .success: self.onUploaded?(w.local.lastPathComponent)
-            case .failure(let e): self.onError?("Не удалось загрузить \(w.local.lastPathComponent): \(e.localizedDescription)")
-            }
-            if w.pending {
-                w.pending = false
-                if let m = Self.mtime(w.local), m != w.lastMod { self.upload(w, mod: m) }
+            case .success:
+                self.onUploaded?(w.local.lastPathComponent)
+                self.onRemoteChanged?(w.session, FileItem.parent(of: w.remotePath))
+            case .failure(let e):
+                w.syncedMod = nil
+                w.failedMod = mod
+                if !(e is CancellationError) { self.onError?("Не удалось загрузить \(w.local.lastPathComponent): \(e.localizedDescription)") }
             }
         }
     }
 
-    private static func mtime(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    private static func isSame(_ item: FileItem, _ url: URL, _ localTime: Date) -> Bool {
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64
+        guard size == item.size, let remote = item.mtime else { return false }
+        return abs(remote.timeIntervalSince(localTime)) < 2
     }
 
-    func stopAll() {
-        watches.values.forEach { $0.source?.cancel() }
-        watches.removeAll()
+    private static func mtime(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 }

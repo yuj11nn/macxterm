@@ -74,7 +74,7 @@ final class AgentController {
     private func listSessions() -> String {
         guard let app else { return "{}" }
         let tabs: [[String: Any]] = app.tabs.map { t in
-            ["name": t.title, "session": t.session.displayName, "host": t.session.destination + ":\(t.session.port)",
+            ["name": t.displayTitle, "session": t.session.displayName, "host": t.session.destination + ":\(t.session.port)",
              "state": "\(t.state)", "active": t.id == app.activeTabID]
         }
         let saved: [[String: Any]] = app.store.sessions.map { s in
@@ -96,10 +96,14 @@ final class AgentController {
         let command = try Self.string(args, "command")
         let timeout = min(max(Self.number(args, "timeout_seconds") ?? 120, 1), 1800)
         let tab = try await ensureConnected(try Self.string(args, "session"))
-        var full = command
-        if let cwd = args["cwd"] as? String, !cwd.isEmpty { full = "cd \(Self.shellPath(cwd)) && \(command)" }
-        let idx = log("run_command", tab, command)
-        guard await approve(idx, tab: tab, title: "выполнить команду", detail: command) else { return denied(idx) }
+        var full = command, shown = command
+        if let cwd = args["cwd"] as? String, !cwd.isEmpty {
+            // Если каталога нет, команда не должна выполниться в домашнем.
+            full = "cd \(SSHCommandBuilder.quotePath(cwd)) || exit 1\n\(command)"
+            shown = "# в каталоге \(cwd)\n\(command)"
+        }
+        let idx = log("run_command", tab, shown)
+        guard await approve(idx, tab: tab, title: "выполнить команду", detail: shown) else { return denied(idx) }
         return try await working(tab) {
             let r = try await SSHRunner(session: tab.session).run(full, timeout: timeout)
             var text = "exit_code: \(r.timedOut ? "timeout after \(Int(timeout))s" : String(r.code))\n"
@@ -123,7 +127,7 @@ final class AgentController {
             app?.activeTabID = tab.id
             tab.sendInternal(text + (enter ? "\r" : ""))
             try? await Task.sleep(for: .milliseconds(Int(waitMs)))
-            let screen = Self.lastLines(tab.outputText(), 40)
+            let screen = Self.lastLines(tab.screenText(), 40)
             finish(idx, .ok, screen)
             return ToolResult(text: "Sent. Terminal now shows (last 40 lines):\n" + screen)
         }
@@ -132,7 +136,7 @@ final class AgentController {
     private func terminalRead(_ args: [String: Any]) async throws -> ToolResult {
         let lines = Int(min(max(Self.number(args, "lines") ?? 60, 1), 2000))
         let tab = try findTab(try Self.string(args, "session"))
-        return ToolResult(text: Self.lastLines(tab.outputText(), lines))
+        return ToolResult(text: Self.lastLines(tab.screenText(), lines))
     }
 
     private func listDirectory(_ args: [String: Any]) async throws -> ToolResult {
@@ -141,7 +145,7 @@ final class AgentController {
         let idx = log("list_directory", tab, path)
         return try await working(tab) {
             let r = try await SSHRunner(session: tab.session)
-                .run("sh -s", stdin: Data("cd \(Self.shellPath(path)) && pwd && LC_ALL=C ls -la\n".utf8), timeout: 30)
+                .run("sh -s", stdin: Data("cd \(SSHCommandBuilder.quotePath(path)) && pwd && LC_ALL=C ls -la\n".utf8), timeout: 30)
             let text = String(decoding: r.out, as: UTF8.self) + String(decoding: r.err, as: UTF8.self)
             finish(idx, r.code == 0 ? .ok : .failed("код \(r.code)"), text)
             return ToolResult(text: Self.truncate(text, 60_000), isError: r.code != 0)
@@ -154,7 +158,7 @@ final class AgentController {
         let tab = try await ensureConnected(try Self.string(args, "session"))
         let idx = log("read_file", tab, path)
         return try await working(tab) {
-            let p = Self.shellPath(path)
+            let p = SSHCommandBuilder.quotePath(path)
             let script = "[ -f \(p) ] || { echo 'not a regular file' >&2; exit 2; }; wc -c < \(p); head -c \(maxBytes) -- \(p)\n"
             let r = try await SSHRunner(session: tab.session).run("sh -s", stdin: Data(script.utf8), timeout: 60)
             guard r.code == 0, let nl = r.out.firstIndex(of: 0x0A) else {
@@ -184,7 +188,7 @@ final class AgentController {
         let preview = "\(path) — \(bytes) байт\(append ? ", в конец файла" : "")\n\n" + Self.truncate(content, 3000)
         guard await approve(idx, tab: tab, title: append ? "дописать в файл" : "записать файл", detail: preview) else { return denied(idx) }
         return try await working(tab) {
-            let p = Self.shellPath(path)
+            let p = SSHCommandBuilder.quotePath(path)
             let r = try await SSHRunner(session: tab.session)
                 .run("mkdir -p \"$(dirname -- \(p))\" && cat \(append ? ">>" : ">") \(p)", stdin: Data(content.utf8), timeout: 120)
             guard r.code == 0 else {
@@ -201,7 +205,8 @@ final class AgentController {
     private func findTab(_ name: String) throws -> TerminalSession {
         guard let app else { throw SSHError(message: "MacXterm is not ready") }
         let q = name.lowercased()
-        let match = app.tabs.filter { $0.title.lowercased() == q || $0.session.displayName.lowercased() == q || $0.session.host.lowercased() == q }
+        let match = app.tabs.filter { $0.displayTitle.lowercased() == q || $0.title.lowercased() == q || $0.session.displayName.lowercased() == q || $0.session.host.lowercased() == q
+            || $0.session.destination.lowercased() == q }
         if let t = match.first(where: { $0.state == .connected }) ?? match.first { return t }
         throw SSHError(message: "No open tab named «\(name)». Call connect first or list_sessions to see what is available.")
     }
@@ -214,17 +219,16 @@ final class AgentController {
             return try await waitConnected(t)
         }
         let q = name.lowercased()
+        let adHoc = Session.parse(quick: name)
         let session = app.store.sessions.first { $0.displayName.lowercased() == q || $0.host.lowercased() == q || $0.id.uuidString.lowercased() == q }
-            ?? Session.parse(quick: name)
+            ?? adHoc.flatMap(app.store.matching) ?? adHoc
         guard let session else {
             throw SSHError(message: "Unknown session «\(name)». Use list_sessions, or pass user@host[:port].")
         }
         if !newTab, let t = app.tabs.first(where: { $0.session.id == session.id && $0.state != .disconnected }) {
             return try await waitConnected(t)
         }
-        app.connect(session)
-        guard let t = app.tabs.last else { throw SSHError(message: "Could not open a tab") }
-        return try await waitConnected(t)
+        return try await waitConnected(app.connect(session))
     }
 
     private func waitConnected(_ t: TerminalSession) async throws -> TerminalSession {
@@ -334,12 +338,6 @@ final class AgentController {
 
     static func number(_ args: [String: Any], _ key: String) -> Double? {
         (args[key] as? NSNumber)?.doubleValue ?? (args[key] as? String).flatMap(Double.init)
-    }
-
-    static func shellPath(_ p: String) -> String {
-        if p == "~" { return "\"$HOME\"" }
-        if p.hasPrefix("~/") { return "\"$HOME\"/" + SSHCommandBuilder.quote(String(p.dropFirst(2))) }
-        return SSHCommandBuilder.quote(p)
     }
 
     static func truncate(_ s: String, _ n: Int) -> String {

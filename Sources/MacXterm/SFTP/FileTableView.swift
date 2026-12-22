@@ -194,6 +194,9 @@ final class FileTableCoordinator: NSObject {
     private var sourceItems: [FileItem] = []
     private var currentPath = ""
     private var previewCache: [String: URL] = [:]
+    /// Файл, который сейчас переименовывают: список под полем ввода может обновиться.
+    private var editingItem: FileItem?
+    private var reloadAfterEditing = false
     nonisolated private let promiseQueue: OperationQueue = {
         let q = OperationQueue()
         q.qualityOfService = .userInitiated
@@ -262,6 +265,7 @@ final class FileTableCoordinator: NSObject {
 
     private func reload(keepSelection: Bool) {
         guard let table else { return }
+        if editingItem != nil, keepSelection { reloadAfterEditing = true; return }
         let selected = keepSelection ? Set(selectedItems.map(\.id)) : []
         rows = sorted(sourceItems, by: table.sortDescriptors.first)
         table.reloadData()
@@ -340,7 +344,8 @@ final class FileTableCoordinator: NSObject {
               let tf = cell.textField else { return }
         tf.isEditable = true
         tf.delegate = self
-        table.window?.makeFirstResponder(tf)
+        editingItem = rows[row]
+        guard table.window?.makeFirstResponder(tf) == true else { editingItem = nil; return }
         if let editor = tf.currentEditor() {
             let name = rows[row].name
             let stem = rows[row].isDir ? name : (name as NSString).deletingPathExtension
@@ -382,16 +387,7 @@ final class FileTableCoordinator: NSObject {
 
     func upload(_ urls: [URL], to dir: String) {
         guard let app, let fs else { return }
-        let files = urls.filter { $0.isFileURL && !TempDirs.contains($0) }
-        for u in files {
-            app.transfers.upload(fs.session, local: u, toRemoteDir: dir) { [weak fs] r in
-                guard let fs, case .success = r else { return }
-                if fs.path == dir {
-                    fs.pendingSelection = (u.lastPathComponent, false)
-                    fs.refresh()
-                }
-            }
-        }
+        app.upload(urls, to: dir, fs: fs)
     }
 
     func download(_ items: [FileItem], to dir: URL?) {
@@ -648,7 +644,7 @@ extension FileTableCoordinator: NSFilePromiseProviderDelegate {
                 completionHandler(SSHError(message: "Нет соединения")); return
             }
             app.transfers.download(fs.session, remote: item.path, isDir: item.isDir, size: item.size,
-                                   to: url.deletingLastPathComponent()) { r in
+                                   as: url) { r in
                 switch r {
                 case .success: completionHandler(nil)
                 case .failure(let e): completionHandler(e)
@@ -664,9 +660,14 @@ extension FileTableCoordinator: NSTextFieldDelegate {
     func controlTextDidEndEditing(_ obj: Notification) {
         guard let tf = obj.object as? NSTextField, let table, let fs else { return }
         tf.isEditable = false
-        let row = table.row(for: tf)
-        guard row >= 0, row < rows.count else { return }
-        let item = rows[row]
+        guard let item = editingItem else { return }
+        editingItem = nil
+        defer {
+            if reloadAfterEditing {
+                reloadAfterEditing = false
+                DispatchQueue.main.async { self.reload(keepSelection: true) }
+            }
+        }
         let newName = tf.stringValue.trimmingCharacters(in: .whitespaces)
         let cancelled = (obj.userInfo?["NSTextMovement"] as? Int) == NSTextMovement.cancel.rawValue
         if cancelled || newName.isEmpty || newName == item.name || newName.contains("/") {
@@ -685,9 +686,7 @@ extension FileTableCoordinator: NSTextFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.cancelOperation(_:)) {
-            textView.string = (control as? NSTextField).flatMap { tf in
-                table.map { t in t.row(for: tf) }.flatMap { $0 >= 0 && $0 < rows.count ? rows[$0].name : nil }
-            } ?? textView.string
+            textView.string = editingItem?.name ?? textView.string
             control.window?.makeFirstResponder(table)
             return true
         }

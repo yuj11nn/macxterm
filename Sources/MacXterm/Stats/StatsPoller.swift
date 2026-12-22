@@ -42,6 +42,8 @@ enum StatsParser {
     uname -n 2>/dev/null
     """
 
+    private static let virtualPrefixes = ["veth", "docker", "br-", "virbr", "vnet", "tun", "tap", "wg", "tailscale", "cni", "flannel", "cali", "dummy", "ifb"]
+
     struct Result: Sendable {
         var stats: ServerStats
         var counters: StatsCounters
@@ -91,15 +93,19 @@ enum StatsParser {
         if let u = ul.first?.split(separator: " ").first { st.uptime = TimeInterval(u) ?? 0 }
         if ul.count > 1 { st.load = ul[1].split(separator: " ").prefix(3).compactMap { Double($0) } }
 
-        // 5. Сеть: «iface: rx_bytes … (8 полей) tx_bytes …», без lo
-        var rx: UInt64 = 0, tx: UInt64 = 0
+        // 5. Сеть: «iface: rx_bytes … (8 полей) tx_bytes …». Мосты, туннели и контейнеры не считаем:
+        // их трафик уже прошёл через физический интерфейс, иначе скорость удваивается.
+        var rx: UInt64 = 0, tx: UInt64 = 0, virtualRx: UInt64 = 0, virtualTx: UInt64 = 0, physical = false
         for l in section(4) {
             guard let colon = l.firstIndex(of: ":") else { continue }
             let name = l[..<colon].trimmingCharacters(in: .whitespaces)
             if name == "lo" { continue }
             let n = l[l.index(after: colon)...].split(separator: " ", omittingEmptySubsequences: true).compactMap { UInt64($0) }
-            if n.count >= 9 { rx &+= n[0]; tx &+= n[8] }
+            guard n.count >= 9 else { continue }
+            if virtualPrefixes.contains(where: name.hasPrefix) { virtualRx &+= n[0]; virtualTx &+= n[8] }
+            else { rx &+= n[0]; tx &+= n[8]; physical = true }
         }
+        if !physical { rx = virtualRx; tx = virtualTx }
 
         // 6. nproc, 7. hostname
         st.cores = max(1, Int(section(5).first ?? "") ?? 1)
@@ -122,6 +128,20 @@ enum StatsParser {
             st.txRate = Double(cur.tx - p.tx) / dt
         }
     }
+}
+
+struct ProcessUsage: Identifiable, Sendable {
+    let id: Int  // PID
+    let name: String
+    let percent: Double
+}
+
+struct Partition: Identifiable, Sendable {
+    let mount: String
+    let total: UInt64
+    let used: UInt64
+    let percent: Int
+    var id: String { mount }
 }
 
 /// Периодический опрос метрик через ControlMaster. Работает только для активной подключённой вкладки.
@@ -167,6 +187,31 @@ final class StatsPoller {
         cpuHistory = []
         unavailable = false
         prev = nil
+    }
+
+    /// Подробности для поповера: самые прожорливые процессы.
+    func topProcesses(byMemory: Bool) async -> [ProcessUsage] {
+        let key = byMemory ? "pmem" : "pcpu"
+        let script = "LC_ALL=C ps -eo \(key)=,pid=,comm= --sort=-\(key) 2>/dev/null | head -6"
+        guard let r = try? await SSHRunner(session: session).run("sh -s", stdin: Data(script.utf8), timeout: 10) else { return [] }
+        return r.stdout.split(separator: "\n").compactMap { l in
+            let p = l.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard p.count == 3, let v = Double(p[0]), let pid = Int(p[1]) else { return nil }
+            return ProcessUsage(id: pid, name: String(p[2]).trimmingCharacters(in: .whitespaces), percent: v)
+        }
+    }
+
+    /// Подробности для поповера: разделы дисков.
+    func partitions() async -> [Partition] {
+        let script = "df -Pk 2>/dev/null | tail -n +2"
+        guard let r = try? await SSHRunner(session: session).run("sh -s", stdin: Data(script.utf8), timeout: 10) else { return [] }
+        return r.stdout.split(separator: "\n").compactMap { l in
+            let p = l.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
+            guard p.count == 6, p[0].hasPrefix("/dev/") || p[5] == "/", let total = UInt64(p[1]), total > 0, let used = UInt64(p[2]),
+                  !p[5].hasPrefix("/etc/"), !p[0].hasPrefix("/dev/loop") else { return nil }
+            return Partition(mount: String(p[5]), total: total * 1024, used: used * 1024,
+                             percent: Int(p[4].dropLast()) ?? Int(used * 100 / total))
+        }
     }
 
     private func pollOnce() async {

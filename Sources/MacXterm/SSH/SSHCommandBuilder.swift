@@ -21,6 +21,16 @@ enum SSHCommandBuilder {
     /// Экранирование для удалённого shell: `'` → `'\''`.
     static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
+    /// Путь для удалённого shell: `~` раскрывается, остальное экранируется.
+    static func quotePath(_ p: String) -> String {
+        if p == "~" { return "\"$HOME\"" }
+        if p.hasPrefix("~/") { return "\"$HOME\"/" + quote(String(p.dropFirst(2))) }
+        return quote(p)
+    }
+
+    /// Опции ssh, за которыми следует значение.
+    static let optionsWithValue: Set<Character> = Set("BbcDEeFIiJLlmOopQRSWw")
+
     static func extraArgs(_ s: Session) -> [String] {
         guard let e = s.extraSSHArgs?.trimmingCharacters(in: .whitespaces), !e.isEmpty else { return [] }
         return splitArgs(e)
@@ -32,10 +42,41 @@ enum SSHCommandBuilder {
         for c in s {
             if let qq = q { if c == qq { q = nil } else { cur.append(c) }; continue }
             if c == "\"" || c == "'" { q = c; has = true; continue }
-            if c == " " { if has || !cur.isEmpty { out.append(cur); cur = ""; has = false }; continue }
+            if c.isWhitespace { if has || !cur.isEmpty { out.append(cur); cur = ""; has = false }; continue }
             cur.append(c)
         }
         if has || !cur.isEmpty { out.append(cur) }
+        return out
+    }
+
+    /// Обратная операция к `splitArgs`.
+    static func joinArgs(_ a: [String]) -> String {
+        a.map { $0.isEmpty || $0.contains(where: { $0.isWhitespace || $0 == "'" })
+            ? ($0.contains("\"") ? "'\($0)'" : "\"\($0)\"")
+            : ($0.contains("\"") ? "'\($0)'" : $0) }.joined(separator: " ")
+    }
+
+    /// Доп. аргументы для вызовов через готовый мастер. Нужны только те, что определяют само подключение:
+    /// пробросы портов, `-A`, `-v` и прочее уже применены в терминале, а scp их не понимает.
+    static func connectionArgs(_ s: Session) -> [String] {
+        var out: [String] = []
+        var rest = extraArgs(s)[...]
+        while let t = rest.popFirst() {
+            guard t.hasPrefix("-"), t.count > 1 else { continue }
+            let flag = t[t.index(after: t.startIndex)]
+            guard optionsWithValue.contains(flag) else { continue }
+            guard let value = t.count > 2 ? String(t.dropFirst(2)) : rest.popFirst() else { break }
+            switch flag {
+            case "J", "F": out += ["-\(flag)", value]
+            case "l": out += ["-o", "User=\(value)"]
+            case "o":
+                let key = value.lowercased().replacingOccurrences(of: " ", with: "")
+                let skip = ["localforward", "remoteforward", "dynamicforward", "remotecommand", "requesttty",
+                            "controlmaster", "controlpath", "controlpersist"]
+                if !skip.contains(where: key.hasPrefix) { out += ["-o", value] }
+            default: break
+            }
+        }
         return out
     }
 
@@ -65,7 +106,7 @@ enum SSHCommandBuilder {
         if savedSecret(s) && Askpass.scriptPath != nil { a += ["-o", "NumberOfPasswordPrompts=1"] }
         a += ["-p", String(s.port)] + keyArgs(s) + extraArgs(s) + [s.destination]
         if let dir = s.initialRemoteDir, !dir.isEmpty {
-            a += ["cd \(quote(dir)) 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l"]
+            a += ["cd \(quotePath(dir)) 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l"]
         }
         return a
     }
@@ -73,15 +114,16 @@ enum SSHCommandBuilder {
     /// Аргументы фоновых вызовов через уже открытый мастер.
     static func slaveOptions(_ s: Session) -> [String] {
         ["-o", "ControlPath=\(controlPath)", "-o", "ControlMaster=no", "-o", "BatchMode=yes",
-         "-o", "StrictHostKeyChecking=accept-new"] + keyArgs(s) + extraArgs(s)
+         "-o", "StrictHostKeyChecking=accept-new"] + keyArgs(s) + connectionArgs(s)
     }
 
     static func remoteCommandArgs(_ s: Session, _ cmd: String) -> [String] {
         slaveOptions(s) + ["-p", String(s.port), s.destination, "--", cmd]
     }
 
-    static func controlArgs(_ s: Session, _ op: String) -> [String] {
-        ["-O", op, "-o", "ControlPath=\(controlPath)", "-p", String(s.port)] + extraArgs(s) + [s.destination]
+    /// `-O check|exit|forward|cancel`; для forward/cancel в `forward` передаётся сам проброс.
+    static func controlArgs(_ s: Session, _ op: String, forward: [String] = []) -> [String] {
+        ["-O", op] + forward + ["-o", "ControlPath=\(controlPath)", "-p", String(s.port)] + connectionArgs(s) + [s.destination]
     }
 
     /// scp в режиме SFTP (по умолчанию в OpenSSH 9): удалённые пути не нужно экранировать.
@@ -92,6 +134,11 @@ enum SSHCommandBuilder {
     static func remoteSpec(_ s: Session, _ path: String) -> String {
         let host = s.host.contains(":") ? "[\(s.host)]" : s.host
         return (s.user.isEmpty ? host : "\(s.user)@\(host)") + ":" + path
+    }
+
+    /// Источник для скачивания: scp раскрывает `* ? [ ]` в удалённых путях, поэтому экранируем их.
+    static func remoteSource(_ s: Session, _ path: String) -> String {
+        remoteSpec(s, String(path.flatMap { "\\*?[]{}".contains($0) ? ["\\", $0] : [$0] }))
     }
 
     /// Окружение терминального ssh. Askpass подключаем только если секрет сохранён.
@@ -107,6 +154,7 @@ enum SSHCommandBuilder {
             env["SSH_ASKPASS"] = ap
             env["SSH_ASKPASS_REQUIRE"] = "force"
             env["MACXTERM_SID"] = s.id.uuidString
+            env["MACXTERM_HOST"] = s.host
             if env["DISPLAY"] == nil { env["DISPLAY"] = ":0" }
         }
         return env

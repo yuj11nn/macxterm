@@ -59,7 +59,7 @@ private struct DisconnectedOverlay: View {
             Spacer()
             HStack(spacing: 12) {
                 Image(systemName: "bolt.slash.fill").foregroundStyle(.red)
-                Text("Соединение закрыто" + (tab.exitCode.map { $0 != 0 ? " (код \($0))" : "" } ?? ""))
+                Text(tab.connectionBroken ? "Соединение разорвано" : "Сеанс завершён")
                     .font(.callout.weight(.medium))
                 Button { tab.reconnect() } label: { Label("Переподключить (R)", systemImage: "arrow.clockwise") }
                     .buttonStyle(.borderedProminent).controlSize(.small)

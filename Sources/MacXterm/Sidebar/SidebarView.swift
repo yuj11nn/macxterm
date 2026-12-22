@@ -1,17 +1,17 @@
 import SwiftUI
 
 enum SidebarTab: String, CaseIterable, Identifiable {
-    case sessions, sftp, commands, agent
+    case sessions, sftp, commands, agent, tunnels
     var id: String { rawValue }
     var title: String {
-        switch self { case .sessions: "Сессии"; case .sftp: "SFTP"; case .commands: "Команды"; case .agent: "Агент" }
+        switch self { case .sessions: "Сессии"; case .sftp: "SFTP"; case .commands: "Команды"; case .agent: "Агент"; case .tunnels: "Туннели" }
     }
     var icon: String {
-        switch self { case .sessions: "server.rack"; case .sftp: "folder"; case .commands: "terminal"; case .agent: "sparkles" }
+        switch self { case .sessions: "server.rack"; case .sftp: "folder"; case .commands: "terminal"; case .agent: "sparkles"; case .tunnels: "arrow.left.arrow.right" }
     }
 }
 
-/// Сайдбар как в MobaXterm: вкладки «Сессии / SFTP / Команды», каждая на всю высоту.
+/// Сайдбар как в MobaXterm: вкладки «Сессии / SFTP / Команды / Агент / Туннели», каждая на всю высоту.
 /// При подключении сам переключается на SFTP, при закрытии всех вкладок — обратно на сессии.
 struct SidebarView: View {
     @Environment(AppState.self) private var app
@@ -30,6 +30,8 @@ struct SidebarView: View {
                     .allowsHitTesting(app.sidebarTab == .commands)
                 AgentPanel().opacity(app.sidebarTab == .agent ? 1 : 0)
                     .allowsHitTesting(app.sidebarTab == .agent)
+                TunnelsPanel().opacity(app.sidebarTab == .tunnels ? 1 : 0)
+                    .allowsHitTesting(app.sidebarTab == .tunnels)
             }
             .transaction { $0.animation = nil } // без «наплыва» панелей друг на друга
         }
@@ -39,7 +41,7 @@ struct SidebarView: View {
 private struct SidebarSwitcher: View {
     @Environment(AppState.self) private var app
     @Namespace private var ns
-    /// Подпись только у выбранной вкладки — четыре вкладки помещаются в любой ширине сайдбара.
+    /// Подпись только у выбранной вкладки — пять вкладок помещаются в любой ширине сайдбара.
     private let compact = true
 
     var body: some View {
@@ -58,7 +60,7 @@ private struct SidebarSwitcher: View {
                         badge(t)
                     }
                     .foregroundStyle(on ? Color.primary : Color.secondary)
-                    .frame(maxWidth: on || !compact ? .infinity : 40).frame(height: 24)
+                    .frame(maxWidth: on || !compact ? .infinity : 34).frame(height: 24)
                     .background {
                         if on {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -85,6 +87,8 @@ private struct SidebarSwitcher: View {
             Circle().fill(.green).frame(width: 5, height: 5)
         } else if t == .agent, app.agent.clientCount > 0 {
             Circle().fill(.purple).frame(width: 5, height: 5)
+        } else if t == .tunnels, let tab = app.activeTab, tab.tunnels.activeCount > 0 {
+            Circle().fill(.green).frame(width: 5, height: 5)
         }
     }
 
@@ -94,6 +98,7 @@ private struct SidebarSwitcher: View {
         case .sftp: "Файлы сервера активной вкладки (⌃2)"
         case .commands: "Популярные и свои команды (⌃3)"
         case .agent: "ИИ-агенты через MCP (⌃4)"
+        case .tunnels: "Порты сервера на вашем Mac (⌃5)"
         }
     }
 }

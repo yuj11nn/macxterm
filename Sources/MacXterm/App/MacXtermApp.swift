@@ -3,12 +3,23 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
+    var hasTransfers: (() -> Bool)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
     /// Пока подключён MCP-клиент (ИИ-агент), приложение работает и без окна.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !AgentController.hasClients }
+    /// Не обрываем незаконченные передачи молча.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard hasTransfers?() == true else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Передача файлов ещё идёт"
+        alert.informativeText = "Если выйти сейчас, незаконченные файлы не докопируются."
+        alert.addButton(withTitle: "Выйти").hasDestructiveAction = true
+        alert.addButton(withTitle: "Отмена").keyEquivalent = "\u{1B}"
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ notification: Notification) { onTerminate?() }
 }
 
@@ -23,11 +34,10 @@ struct MacXtermApp: App {
                 .frame(minWidth: 820, minHeight: 480)
                 .onAppear {
                     delegate.onTerminate = { [app] in
-                        MainActor.assumeIsolated {
-                            app.store.saveNow()
-                            app.closeAll()
-                        }
+                        MainActor.assumeIsolated { app.shutdown() }
                     }
+                    delegate.hasTransfers = { [app] in MainActor.assumeIsolated { app.transfers.hasActive } }
+                    app.windowReady()
                 }
         }
         .defaultSize(width: 1200, height: 760)
@@ -48,6 +58,13 @@ struct AppCommands: Commands {
                 .keyboardShortcut("t")
             Button("Новая сессия…") { app.newSession() }
                 .keyboardShortcut("n")
+            Divider()
+            Menu("Восстановить сессии из копии") {
+                ForEach(app.store.backups) { b in
+                    Button(b.title) { app.restoreSessions(from: b) }
+                }
+            }
+            .disabled(app.store.backups.isEmpty)
         }
         CommandGroup(replacing: .saveItem) {
             Button("Закрыть вкладку") { app.closeActiveTabOrWindow() }
@@ -75,6 +92,8 @@ struct AppCommands: Commands {
                 .keyboardShortcut("3", modifiers: .control)
             Button("Агент") { app.sidebarTab = .agent }
                 .keyboardShortcut("4", modifiers: .control)
+            Button("Туннели") { app.sidebarTab = .tunnels }
+                .keyboardShortcut("5", modifiers: .control)
             Divider()
         }
         CommandMenu("Терминал") {

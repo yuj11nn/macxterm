@@ -14,6 +14,8 @@ enum MCPBridge {
     nonisolated(unsafe) private static var socketFD: Int32 = -1
     nonisolated(unsafe) private static var initializeLine: Data?
     nonisolated(unsafe) private static var clientInitialized = false
+    /// Запросы, отправленные приложению и ещё без ответа (id как JSON-текст → сам id).
+    nonisolated(unsafe) private static var pending: [String: Any] = [:]
 
     static func run() -> Never {
         signal(SIGPIPE, SIG_IGN)
@@ -29,7 +31,9 @@ enum MCPBridge {
             if method == "initialize" { initializeLine = data }
             if method == "notifications/initialized" { clientInitialized = true }
 
+            if method != nil, let id = msg?["id"] { track(id) }
             if currentSocket() >= 0, send(data) { continue }
+            if let id = msg?["id"] { untrack(id) }
             handleLocally(data, msg, method)
         }
         exit(0)
@@ -59,7 +63,11 @@ enum MCPBridge {
                 toolError(id, "Agent access is turned off in MacXterm. Ask the user to enable it in MacXterm → «Агент» tab (⌃4) or Settings.")
                 return
             }
-            if startApp(), send(data) { return }
+            if startApp() {
+                track(id)
+                if send(data) { return }
+                untrack(id)
+            }
             toolError(id, "Could not start MacXterm. Ask the user to open MacXterm and try again.")
         default:
             write(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Method not found: \(method)"]])
@@ -124,16 +132,43 @@ enum MCPBridge {
         lock.lock(); socketFD = fd; lock.unlock()
         Thread.detachNewThread {
             var buf = [UInt8](repeating: 0, count: 65536)
+            var line = Data()
             while true {
                 let n = read(fd, &buf, buf.count)
                 if n <= 0 { break }
-                writeStdout(Data(buf[0..<n]))
+                // Пересылаем целыми строками: по ним видно, на какие запросы уже ответили.
+                for part in buf[0..<n].split(separator: 0x0A, omittingEmptySubsequences: false).enumerated() {
+                    if part.offset > 0 {
+                        if let id = ((try? JSONSerialization.jsonObject(with: line)) as? [String: Any])?["id"] { untrack(id) }
+                        writeStdout(line + Data([0x0A]))
+                        line.removeAll()
+                    }
+                    line.append(contentsOf: part.element)
+                }
             }
             lock.lock()
             if socketFD == fd { socketFD = -1 }
+            let lost = Array(pending.values)
+            pending.removeAll()
             lock.unlock()
             close(fd)
+            // Приложение закрыли посреди вызова: отвечаем сами, иначе агент ждал бы вечно.
+            for id in lost {
+                toolError(id, "MacXterm was closed before the action finished; its result is unknown. Check the server state before retrying.")
+            }
         }
+    }
+
+    private static func key(_ id: Any) -> String { id is String ? "s:\(id)" : "n:\(id)" }
+
+    private static func track(_ id: Any) {
+        lock.lock(); defer { lock.unlock() }
+        pending[key(id)] = id
+    }
+
+    private static func untrack(_ id: Any) {
+        lock.lock(); defer { lock.unlock() }
+        pending[key(id)] = nil
     }
 
     private static func currentSocket() -> Int32 {

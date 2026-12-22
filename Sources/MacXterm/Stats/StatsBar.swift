@@ -143,6 +143,8 @@ private struct MetricsRow: View {
 private struct StatsDetail: View {
     let poller: StatsPoller
     let metric: Metric
+    @State private var processes: [ProcessUsage] = []
+    @State private var partitions: [Partition] = []
 
     var body: some View {
         if let st = poller.stats {
@@ -157,6 +159,7 @@ private struct StatsDetail: View {
                     row("Среднее за период", avg.map { String(format: "%.1f %%", $0) } ?? "—")
                     row("Пик за период", poller.cpuHistory.max().map { String(format: "%.1f %%", $0) } ?? "—")
                     row("Ядер", "\(st.cores)")
+                    processList
                 case .mem:
                     header("Память", "memorychip")
                     bar(st.memPercent)
@@ -167,18 +170,26 @@ private struct StatsDetail: View {
                     } else {
                         row("Swap", "нет")
                     }
+                    processList
                 case .disk:
                     header("Диск /", "internaldrive")
                     bar(Double(st.diskPercent))
                     row("Занято", "\(Fmt.bytes(st.diskUsed)) из \(Fmt.bytes(st.diskTotal))")
                     row("Свободно", Fmt.bytes(st.diskTotal > st.diskUsed ? st.diskTotal - st.diskUsed : 0))
+                    let others = partitions.filter { $0.mount != "/" }
+                    if !others.isEmpty {
+                        Divider()
+                        ForEach(others) { p in
+                            row(p.mount, "\(Fmt.bytes(p.used)) из \(Fmt.bytes(p.total))  ·  \(p.percent)%")
+                        }
+                    }
                 case .load:
                     header("Load average", "gauge.with.dots.needle.33percent")
                     ForEach(Array(zip(["1 мин", "5 мин", "15 мин"], st.load)), id: \.0) { name, v in
                         row(name, String(format: "%.2f  (%.0f%% от %d ядер)", v, v / Double(st.cores) * 100, st.cores))
                     }
                 case .net:
-                    header("Сеть (все интерфейсы, кроме lo)", "network")
+                    header("Сеть (физические интерфейсы)", "network")
                     row("Приём", Fmt.rate(st.rxRate))
                     row("Передача", Fmt.rate(st.txRate))
                 case .uptime:
@@ -191,6 +202,34 @@ private struct StatsDetail: View {
             }
             .padding(14)
             .frame(minWidth: 260, alignment: .leading)
+            .task { await loadDetails() }
+        }
+    }
+
+    @ViewBuilder
+    private var processList: some View {
+        if !processes.isEmpty {
+            Divider()
+            ForEach(processes) { p in
+                HStack {
+                    Text(p.name).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: "\(p.id)").font(.caption).foregroundStyle(.tertiary)
+                    Spacer(minLength: 16)
+                    Text(String(format: "%.1f %%", p.percent)).monospacedDigit()
+                }
+                .font(.callout)
+            }
+        }
+    }
+
+    private func loadDetails() async {
+        while !Task.isCancelled {
+            switch metric {
+            case .cpu, .mem: processes = await poller.topProcesses(byMemory: metric == .mem)
+            case .disk: partitions = await poller.partitions()
+            default: return
+            }
+            try? await Task.sleep(for: .seconds(max(3, Prefs.statsInterval)))
         }
     }
 
@@ -218,6 +257,12 @@ private struct StatsDetail: View {
 
 /// Форматирование размеров, скоростей и времени работы.
 enum Fmt {
+    /// «1 объект», «2 объекта», «5 объектов».
+    static func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
+        let d = n % 10, h = n % 100
+        return "\(n) " + (d == 1 && h != 11 ? one : (2...4).contains(d) && !(12...14).contains(h) ? few : many)
+    }
+
     static func bytes(_ b: UInt64) -> String {
         let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
         var v = Double(b), i = 0

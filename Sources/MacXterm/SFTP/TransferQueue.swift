@@ -19,6 +19,8 @@ final class TransferQueue {
         let total: Int64?
         var state: State = .queued
         var progress: Double?
+        /// До начала скачивания на диске ничего не было — после отмены можно убрать недокачанное.
+        @ObservationIgnored var ownsDestination = false
         @ObservationIgnored var process: Process?
         @ObservationIgnored var completion: ((Result<Void, Error>) -> Void)?
 
@@ -42,10 +44,18 @@ final class TransferQueue {
     /// Скачивает файл/каталог в `localDir`, возвращает итоговый локальный URL.
     func download(_ s: Session, remote: String, isDir: Bool, size: Int64?, to localDir: URL, uniqueName: Bool = false,
                   completion: @escaping (Result<URL, Error>) -> Void) {
-        let name = (remote as NSString).lastPathComponent
-        var dest = localDir.appendingPathComponent(name)
-        if uniqueName { dest = Self.uniqueURL(dest) }
-        let item = Item(direction: .download, name: name, session: s, source: SSHCommandBuilder.remoteSpec(s, remote),
+        var dest = localDir.appendingPathComponent((remote as NSString).lastPathComponent)
+        if uniqueName {
+            let busy = Set(items.filter { $0.isActive && $0.direction == .download }.map(\.destination))
+            dest = Self.uniqueURL(dest, busy: busy)
+        }
+        download(s, remote: remote, isDir: isDir, size: size, as: dest, completion: completion)
+    }
+
+    /// Скачивает ровно в `dest` (имя для перетаскивания выбирает Finder).
+    func download(_ s: Session, remote: String, isDir: Bool, size: Int64?, as dest: URL,
+                  completion: @escaping (Result<URL, Error>) -> Void) {
+        let item = Item(direction: .download, name: dest.lastPathComponent, session: s, source: SSHCommandBuilder.remoteSource(s, remote),
                         destination: dest.path, localWatch: isDir ? nil : dest.path, total: isDir ? nil : size)
         item.completion = { r in completion(r.map { dest }) }
         enqueue(item)
@@ -74,6 +84,10 @@ final class TransferQueue {
         item.process?.terminate()
     }
 
+    func cancelAll() {
+        for i in items where i.isActive { cancel(i) }
+    }
+
     func clearFinished() { items.removeAll { !$0.isActive } }
 
     // MARK: - Внутреннее
@@ -92,6 +106,7 @@ final class TransferQueue {
 
     private func start(_ item: Item) {
         item.state = .running
+        item.ownsDestination = item.direction == .download && !FileManager.default.fileExists(atPath: item.destination)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: SSHCommandBuilder.scp)
         p.arguments = SSHCommandBuilder.scpArgs(item.session, from: item.source, to: item.destination)
@@ -103,6 +118,7 @@ final class TransferQueue {
         errPipe.fileHandleForReading.readabilityHandler = { h in errBuf.append(h.availableData) }
         p.terminationHandler = { [weak self] proc in
             errPipe.fileHandleForReading.readabilityHandler = nil
+            if let rest = try? errPipe.fileHandleForReading.readToEnd() { errBuf.append(rest) }
             let code = proc.terminationStatus
             let msg = errBuf.string
             Task { @MainActor in
@@ -134,6 +150,11 @@ final class TransferQueue {
         item.state = state
         item.process = nil
         if state == .done { item.progress = 1 }
+        // Обрезанный файл легко принять за целый. Каталог при ошибке оставляем: часть файлов в нём скачана полностью.
+        let failedFile = if case .failed = state { item.localWatch != nil } else { false }
+        if item.ownsDestination, state == .cancelled || failedFile {
+            try? FileManager.default.removeItem(atPath: item.destination)
+        }
         let c = item.completion
         item.completion = nil
         switch state {
@@ -155,14 +176,15 @@ final class TransferQueue {
         pump()
     }
 
-    static func uniqueURL(_ url: URL) -> URL {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return url }
+    /// Свободное имя: такого файла нет на диске и его не качает другая передача.
+    static func uniqueURL(_ url: URL, busy: Set<String> = []) -> URL {
+        func taken(_ u: URL) -> Bool { busy.contains(u.path) || FileManager.default.fileExists(atPath: u.path) }
+        guard taken(url) else { return url }
         let base = url.deletingPathExtension().lastPathComponent, ext = url.pathExtension
         let dir = url.deletingLastPathComponent()
         for i in 2...999 {
             let u = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)")
-            if !fm.fileExists(atPath: u.path) { return u }
+            if !taken(u) { return u }
         }
         return url
     }
@@ -187,6 +209,18 @@ enum TempDirs {
         let u = root.appendingPathComponent(kind).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
+    }
+
+    /// Убирает файлы, оставшиеся от прошлых запусков. Свежие не трогаем: они могут быть открыты в редакторе.
+    static func cleanUp() {
+        let fm = FileManager.default
+        for kind in ["edit", "preview"] {
+            let dirs = (try? fm.contentsOfDirectory(at: root.appendingPathComponent(kind), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            for d in dirs {
+                let changed = (try? d.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                if changed < Date().addingTimeInterval(-3 * 86400) { try? fm.removeItem(at: d) }
+            }
+        }
     }
 
     static func contains(_ url: URL) -> Bool { url.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path) }

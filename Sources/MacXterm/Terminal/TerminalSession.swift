@@ -10,19 +10,22 @@ final class TerminalSession: Identifiable {
     let id = UUID()
     private(set) var session: Session
     var state: ConnectionState = .connecting { didSet { if oldValue != state { updateStats() } } }
-    /// Вкладка выбрана в окне — только для неё работает монитор сервера.
     /// Сколько действий агента сейчас идёт в этой вкладке (для индикатора).
     var agentWorking = 0
+    /// Вкладка выбрана в окне — только для неё работает монитор сервера.
     var isActiveTab = false { didSet { if oldValue != isActiveTab { updateStats() } } }
     var title: String
     /// Имя, заданное пользователем («Переименовать»); перекрывает заголовок от терминала.
-    var customTitle: String?
+    var customTitle: String? { didSet { if oldValue != customTitle { onAppearanceChanged?() } } }
     /// Цвет вкладки, если задан вручную; иначе цвет сессии.
-    var tabColor: String?
+    var tabColor: String? { didSet { if oldValue != tabColor { onAppearanceChanged?() } } }
     var exitCode: Int32?
+    /// Соединение оборвалось (а не закрыто командой exit): ssh в этом случае возвращает 255.
+    var connectionBroken: Bool { state == .disconnected && (exitCode == nil || exitCode == 255) }
     @ObservationIgnored let view: MXTerminalView
     let fs: RemoteFS
     let stats: StatsPoller
+    let tunnels: TunnelManager
     @ObservationIgnored private var masterTask: Task<Void, Never>?
     @ObservationIgnored private var osc7Installed = false
     @ObservationIgnored private var exitWatcher: DispatchSourceProcess?
@@ -31,6 +34,12 @@ final class TerminalSession: Identifiable {
     @ObservationIgnored var onInput: ((ArraySlice<UInt8>) -> Void)?
     /// Соединение закрылось само (не через закрытие вкладки).
     @ObservationIgnored var onDisconnected: (() -> Void)?
+    /// Размер терминала, который сейчас на экране.
+    @ObservationIgnored var visibleSize: (() -> NSSize?)?
+    /// Имя или цвет вкладки изменились.
+    @ObservationIgnored var onAppearanceChanged: (() -> Void)?
+    /// Этим же соединением пользуется другая вкладка.
+    @ObservationIgnored var isConnectionShared: (() -> Bool)?
 
     var displayTitle: String { customTitle ?? title }
     var colorName: String? { tabColor ?? session.color }
@@ -41,6 +50,7 @@ final class TerminalSession: Identifiable {
         self.view = MXTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         self.fs = RemoteFS(session: session)
         self.stats = StatsPoller(session: session)
+        self.tunnels = TunnelManager(session: session)
         view.owner = self
         view.processDelegate = self
         fs.terminal = self
@@ -52,30 +62,58 @@ final class TerminalSession: Identifiable {
         state = .connecting
         exitCode = nil
         osc7Installed = false
+        masterTask?.cancel()
+        let s = session
+        masterTask = Task { [weak self] in
+            await self?.waitForLayout()
+            guard !Task.isCancelled else { return }
+            self?.launch()
+            // Ждём, пока жив ssh: пароль или код 2FA можно вводить сколько угодно.
+            guard await ControlMaster.waitReady(s), let self, !Task.isCancelled, self.state == .connecting else { return }
+            self.state = .connected
+            self.fs.connectionReady()
+            self.onConnected?()
+        }
+    }
+
+    private func launch() {
         let env = SSHCommandBuilder.environment(session).map { "\($0.key)=\($0.value)" }
         view.startProcess(executable: SSHCommandBuilder.ssh, args: SSHCommandBuilder.terminalArgs(session),
                           environment: env, execName: "ssh", currentDirectory: NSHomeDirectory())
         watchExit()
-        masterTask?.cancel()
-        let s = session
-        masterTask = Task { [weak self] in
-            let ok = await ControlMaster.waitReady(s)
-            guard let self, !Task.isCancelled, self.state == .connecting else { return }
-            if ok {
-                self.state = .connected
-                self.fs.connectionReady()
-                self.onConnected?()
-            } else {
-                self.fs.connectionFailed("Не удалось дождаться входа в терминале")
-            }
+    }
+
+    /// Ждём, пока терминал получит окончательный размер (не дольше 0,4 с). Если размер меняется сразу
+    /// после входа, bash перерисовывает первое приглашение и ставит курсор не туда.
+    private func waitForLayout() async {
+        var last = NSSize.zero
+        for _ in 0..<10 {
+            if view.window != nil, view.frame.size == last, last.width > 0 { return }
+            last = view.window == nil ? .zero : view.frame.size
+            try? await Task.sleep(for: .milliseconds(40))
+            if Task.isCancelled { return }
         }
+        // Вкладка открыта в фоне: берём размер той, что сейчас на экране.
+        if view.window == nil, let size = visibleSize?(), size.width > 0 { view.setFrameSize(size) }
     }
 
     func reconnect() {
         guard state == .disconnected else { return }
         view.feed(text: "\r\n\u{1B}[2m— переподключение —\u{1B}[0m\r\n")
-        start()
+        // После обрыва сети (сон Mac, смена Wi-Fi) может остаться мёртвый мастер: новый ssh завис бы на нём.
+        guard connectionBroken, isConnectionShared?() != true else { start(); return }
+        state = .connecting
+        fs.phase = .waiting
+        let s = session
+        masterTask?.cancel()
+        masterTask = Task { [weak self] in
+            await ControlMaster.exitAndWait(s)
+            guard let self, !Task.isCancelled else { return }
+            self.start()
+        }
     }
+
+    func setTunnels(_ list: [Tunnel]) { session.tunnels = list.isEmpty ? nil : list }
 
     /// Закрывает процесс; мастер гасим, только если его больше никто не использует.
     func close(masterStillUsed: Bool) {
@@ -84,7 +122,13 @@ final class TerminalSession: Identifiable {
         masterTask?.cancel()
         stats.stop()
         fs.shutdown()
-        if state != .disconnected { view.terminate() }
+        tunnels.connectionLost()
+        if state != .disconnected {
+            let pid = view.process.shellPid
+            view.terminate()
+            // Забираем код выхода, чтобы не копить процессы-зомби.
+            if pid > 0 { DispatchQueue.global().async { var st: Int32 = 0; waitpid(pid, &st, 0) } }
+        }
         view.teardown()
         if !masterStillUsed { ControlMaster.exit(session) }
     }
@@ -118,6 +162,7 @@ final class TerminalSession: Identifiable {
         exitCode = status.map { s in (s & 0x7F) != 0 ? 128 + (s & 0x7F) : (s >> 8) & 0xFF }
         state = .disconnected
         fs.connectionLost()
+        tunnels.connectionLost()
         onDisconnected?()
     }
 
@@ -143,8 +188,13 @@ final class TerminalSession: Identifiable {
     }
 
     /// Весь буфер (с прокруткой) как текст, без хвостовых пустых строк.
-    func outputText() -> String {
-        let data = view.getTerminal().getBufferAsData(kind: .normal)
+    func outputText() -> String { text(of: .normal) }
+
+    /// То, что сейчас видно на экране: для vim, htop и других полноэкранных программ — их экран.
+    func screenText() -> String { text(of: view.getTerminal().isCurrentBufferAlternate ? .alt : .normal) }
+
+    private func text(of kind: Terminal.BufferKind) -> String {
+        let data = view.getTerminal().getBufferAsData(kind: kind)
         var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
         while let l = lines.last, l.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
         return lines.joined(separator: "\n") + "\n"
@@ -168,6 +218,8 @@ final class TerminalSession: Identifiable {
     func focus() { view.window?.makeFirstResponder(view) }
 
     func clear() {
+        // В vim, htop и подобных сброс сломал бы экран — просим программу перерисоваться.
+        if view.getTerminal().isCurrentBufferAlternate { sendInternal("\u{0C}"); return }
         view.getTerminal().resetToInitialState()
         view.needsDisplay = true
         if state == .connected || state == .connecting { sendInternal("\u{0C}") }
@@ -266,13 +318,20 @@ final class MXTerminalView: LocalProcessTerminalView {
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
         if let owner, owner.state == .disconnected {
-            if data.count == 1, data.first == UInt8(ascii: "r") || data.first == UInt8(ascii: "R") {
-                owner.reconnect()
-            }
+            // «к» — та же клавиша в русской раскладке.
+            if ["r", "R", "к", "К"].contains(String(decoding: data, as: UTF8.self)) { owner.reconnect() }
             return
         }
         if !suppressBroadcast { owner?.onInput?(data) }
         super.send(source: source, data: data)
+    }
+
+    /// Ответы самого терминала на запросы программ (позиция курсора, тип терминала) — не ввод пользователя.
+    override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        let previous = suppressBroadcast
+        suppressBroadcast = true
+        super.send(source: source, data: data)
+        suppressBroadcast = previous
     }
 
     func sendDirect(_ data: ArraySlice<UInt8>) { super.send(source: self, data: data) }
