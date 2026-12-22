@@ -12,6 +12,7 @@ let package = Package(
             name: "MacXterm",
             dependencies: [.product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Sources/MacXterm"
-        )
+        ),
+        .testTarget(name: "MacXtermTests", dependencies: ["MacXterm"], path: "Tests/MacXtermTests"),
     ]
 )
