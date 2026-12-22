@@ -157,6 +157,8 @@ final class StatsPoller {
     @ObservationIgnored private let session: Session
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var prev: StatsCounters?
+    /// Разделы нужны до открытия поповера: он не должен менять высоту на экране.
+    @ObservationIgnored private(set) var knownPartitions: [Partition]?
 
     init(session: Session) { self.session = session }
 
@@ -169,6 +171,8 @@ final class StatsPoller {
                 guard let self else { return }
                 await self.pollOnce()
                 guard !Task.isCancelled, self.task != nil else { return }
+                if self.stats != nil, self.knownPartitions == nil { await self.loadPartitions() }
+                guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: .seconds(Prefs.statsInterval))
             }
         }
@@ -187,12 +191,15 @@ final class StatsPoller {
         cpuHistory = []
         unavailable = false
         prev = nil
+        knownPartitions = nil
     }
+
+    nonisolated static let processLimit = 6
 
     /// Подробности для поповера: самые прожорливые процессы.
     func topProcesses(byMemory: Bool) async -> [ProcessUsage] {
         let key = byMemory ? "pmem" : "pcpu"
-        let script = "LC_ALL=C ps -eo \(key)=,pid=,comm= --sort=-\(key) 2>/dev/null | head -6"
+        let script = "LC_ALL=C ps -eo \(key)=,pid=,comm= --sort=-\(key) 2>/dev/null | head -\(Self.processLimit)"
         guard let r = try? await SSHRunner(session: session).run("sh -s", stdin: Data(script.utf8), timeout: 10) else { return [] }
         return r.stdout.split(separator: "\n").compactMap { l in
             let p = l.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
@@ -201,17 +208,20 @@ final class StatsPoller {
         }
     }
 
-    /// Подробности для поповера: разделы дисков.
-    func partitions() async -> [Partition] {
+    /// Подробности для поповера: разделы дисков (кроме корня).
+    @discardableResult
+    func loadPartitions() async -> [Partition] {
         let script = "df -Pk 2>/dev/null | tail -n +2"
-        guard let r = try? await SSHRunner(session: session).run("sh -s", stdin: Data(script.utf8), timeout: 10) else { return [] }
-        return r.stdout.split(separator: "\n").compactMap { l in
+        guard let r = try? await SSHRunner(session: session).run("sh -s", stdin: Data(script.utf8), timeout: 10), r.code == 0 else { return [] }
+        let list: [Partition] = r.stdout.split(separator: "\n").compactMap { l in
             let p = l.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
-            guard p.count == 6, p[0].hasPrefix("/dev/") || p[5] == "/", let total = UInt64(p[1]), total > 0, let used = UInt64(p[2]),
+            guard p.count == 6, p[0].hasPrefix("/dev/"), p[5] != "/", let total = UInt64(p[1]), total > 0, let used = UInt64(p[2]),
                   !p[5].hasPrefix("/etc/"), !p[0].hasPrefix("/dev/loop") else { return nil }
             return Partition(mount: String(p[5]), total: total * 1024, used: used * 1024,
                              percent: Int(p[4].dropLast()) ?? Int(used * 100 / total))
         }
+        knownPartitions = list
+        return list
     }
 
     private func pollOnce() async {

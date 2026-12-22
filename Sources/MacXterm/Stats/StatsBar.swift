@@ -133,18 +133,25 @@ private struct MetricsRow: View {
         }
         .buttonStyle(.plain)
         .help(help)
-        .popover(isPresented: Binding(get: { open == m }, set: { if !$0 { open = nil } }), arrowEdge: .top) {
+        .popover(isPresented: Binding(get: { open == m }, set: { if !$0, open == m { open = nil } }), arrowEdge: .top) {
             StatsDetail(poller: poller, metric: m)
         }
     }
 }
 
-/// Поповер с подробностями по метрике.
+/// Поповер с подробностями по метрике. Размер не должен меняться после открытия: macOS растягивает
+/// открытый поповер вниз, и он накрывает строку метрик и уходит под Dock.
 private struct StatsDetail: View {
     let poller: StatsPoller
     let metric: Metric
-    @State private var processes: [ProcessUsage] = []
-    @State private var partitions: [Partition] = []
+    @State private var processes: [ProcessUsage]?
+    @State private var partitions: [Partition]
+
+    init(poller: StatsPoller, metric: Metric) {
+        self.poller = poller
+        self.metric = metric
+        _partitions = State(initialValue: Array((poller.knownPartitions ?? []).prefix(10)))
+    }
 
     var body: some View {
         if let st = poller.stats {
@@ -176,17 +183,17 @@ private struct StatsDetail: View {
                     bar(Double(st.diskPercent))
                     row("Занято", "\(Fmt.bytes(st.diskUsed)) из \(Fmt.bytes(st.diskTotal))")
                     row("Свободно", Fmt.bytes(st.diskTotal > st.diskUsed ? st.diskTotal - st.diskUsed : 0))
-                    let others = partitions.filter { $0.mount != "/" }
-                    if !others.isEmpty {
+                    if !partitions.isEmpty {
                         Divider()
-                        ForEach(others) { p in
+                        ForEach(partitions) { p in
                             row(p.mount, "\(Fmt.bytes(p.used)) из \(Fmt.bytes(p.total))  ·  \(p.percent)%")
                         }
                     }
                 case .load:
                     header("Load average", "gauge.with.dots.needle.33percent")
                     ForEach(Array(zip(["1 мин", "5 мин", "15 мин"], st.load)), id: \.0) { name, v in
-                        row(name, String(format: "%.2f  (%.0f%% от %d ядер)", v, v / Double(st.cores) * 100, st.cores))
+                        row(name, String(format: "%.2f  (%.0f%% от %d %@)", v, v / Double(st.cores) * 100, st.cores,
+                                         st.cores % 10 == 1 && st.cores % 100 != 11 ? "ядра" : "ядер"))
                     }
                 case .net:
                     header("Сеть (физические интерфейсы)", "network")
@@ -201,32 +208,49 @@ private struct StatsDetail: View {
                 Text("Обновление каждые \(Int(Prefs.statsInterval)) с").font(.caption2).foregroundStyle(.tertiary)
             }
             .padding(14)
-            .frame(minWidth: 260, alignment: .leading)
+            .frame(width: 288, alignment: .leading)
             .task { await loadDetails() }
         }
     }
 
+    /// Место под все строки занято сразу, ещё до ответа сервера.
     @ViewBuilder
     private var processList: some View {
-        if !processes.isEmpty {
-            Divider()
-            ForEach(processes) { p in
-                HStack {
-                    Text(p.name).lineLimit(1).truncationMode(.middle)
-                    Text(verbatim: "\(p.id)").font(.caption).foregroundStyle(.tertiary)
-                    Spacer(minLength: 16)
-                    Text(String(format: "%.1f %%", p.percent)).monospacedDigit()
+        Divider()
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 10) {
+                ForEach(0..<StatsPoller.processLimit, id: \.self) { _ in processRow("…", "0", "0") }
+            }
+            .hidden()
+            if let processes, !processes.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(processes) { p in processRow(p.name, "\(p.id)", String(format: "%.1f %%", p.percent)) }
                 }
-                .font(.callout)
+            } else {
+                Text(processes == nil ? "Загружаю процессы…" : "Сервер не отдал список процессов")
+                    .font(.callout).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func processRow(_ name: String, _ pid: String, _ value: String) -> some View {
+        HStack {
+            Text(name).lineLimit(1).truncationMode(.middle)
+            Text(pid).font(.caption).foregroundStyle(.tertiary).lineLimit(1)
+            Spacer(minLength: 16)
+            Text(value).monospacedDigit().lineLimit(1)
+        }
+        .font(.callout)
     }
 
     private func loadDetails() async {
         while !Task.isCancelled {
             switch metric {
             case .cpu, .mem: processes = await poller.topProcesses(byMemory: metric == .mem)
-            case .disk: partitions = await poller.partitions()
+            case .disk:
+                // Обновляем числа; новые разделы появятся при следующем открытии.
+                let fresh = await poller.loadPartitions()
+                partitions = partitions.map { old in fresh.first { $0.id == old.id } ?? old }
             default: return
             }
             try? await Task.sleep(for: .seconds(max(3, Prefs.statsInterval)))
@@ -243,9 +267,9 @@ private struct StatsDetail: View {
 
     private func row(_ k: String, _ v: String) -> some View {
         HStack {
-            Text(k).foregroundStyle(.secondary)
+            Text(k).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 16)
-            Text(v).monospacedDigit().textSelection(.enabled)
+            Text(v).monospacedDigit().lineLimit(1).textSelection(.enabled).layoutPriority(1)
         }
         .font(.callout)
     }
